@@ -103,14 +103,26 @@ variables:
       {% endif %}
     {% endfor %}
     {{ ns.items }}
-  valid_settings: >-
+  invalid_entries: >-
     {% set id = '^[A-Za-z0-9_.-]+$' %}
-    {{ zone_entries | count > 0
-       and targets | count == zone_entries | count
-       and targets | rejectattr('camera', 'match', id) | list | count == 0
-       and targets | rejectattr('zone', 'match', id) | list | count == 0
-       and mqtt_prefix is string
+    {% set ns = namespace(items=[]) %}
+    {% for entry in zone_entries %}
+      {% set parts = (entry | string).split('/') %}
+      {% if parts | count != 2
+         or not (parts[0] | trim) is match(id)
+         or not (parts[1] | trim) is match(id) %}
+        {% set ns.items = ns.items + [entry | string] %}
+      {% endif %}
+    {% endfor %}
+    {{ ns.items }}
+  prefix_valid: >-
+    {{ mqtt_prefix is string
        and mqtt_prefix is match('^[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*$') }}
+  valid_settings: >-
+    {{ zone_entries | count > 0 and invalid_entries | count == 0 and prefix_valid }}
+  notification_id: >-
+    {{ 'frigate_false_alarm_prevention_'
+       ~ (this.entity_id if this is defined and this.entity_id is defined else 'manual') }}
   presence_on: >-
     {{ presence_entities | select('is_state', 'on') | list | count > 0 }}
 
@@ -119,12 +131,30 @@ actions:
       - condition: template
         value_template: "{{ not valid_settings }}"
     then:
-      - stop: >-
-          Invalid configuration. Enter each zone as camera/zone using Frigate IDs
-          (letters, numbers, underscores, dots and hyphens). The MQTT prefix may
-          contain slash-separated segments, but no leading or trailing slash,
-          spaces or MQTT wildcards.
+      - action: persistent_notification.create
+        data:
+          notification_id: "{{ notification_id }}"
+          title: "Frigate false alarm prevention: invalid configuration"
+          message: >-
+            {%- if zone_entries | count == 0 -%}
+              No zones are configured.
+            {%- endif -%}
+            {%- if invalid_entries | count > 0 -%}
+              Invalid zone entries: {{ invalid_entries | join(', ') }}.
+              Enter each zone as camera/zone with the IDs from the Frigate
+              configuration, for example front_door/entrance.
+            {%- endif -%}
+            {%- if not prefix_valid %}
+              Invalid MQTT prefix: {{ mqtt_prefix }}. Use Frigate's topic_prefix
+              without leading or trailing slash, spaces or wildcards.
+            {%- endif %}
+            Zones are not changed until this is fixed.
+      - stop: Invalid configuration, see the notification for details.
         error: true
+    else:
+      - action: persistent_notification.dismiss
+        data:
+          notification_id: "{{ notification_id }}"
 
   - if:
       - condition: template
