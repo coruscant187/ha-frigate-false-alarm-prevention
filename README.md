@@ -19,11 +19,23 @@ Home Assistant blueprint that turns selected [Frigate](https://frigate.video) zo
 4. Optionally add suppression conditions, for example an `input_boolean` to switch the feature on and off.
 5. Test: while present, the zones should show as off in Frigate; after leaving, they should be on again.
 
+The camera ID is the key under `cameras:` in the Frigate configuration, not its friendly name. Each zone is listed under its camera:
+
+```yaml
+cameras:
+  front_door:      # camera ID
+    zones:
+      entrance:    # zone ID → front_door/entrance
+        coordinates: ...
+```
+
 ## Behavior
 
 While at least one presence entity is `on` and all suppression conditions pass, the listed zones are turned off. Otherwise they are turned on. Unknown or unavailable entities count as off, so alerts stay enabled when presence data is missing.
 
 The desired state is sent on every presence change, when Home Assistant starts, when Frigate comes online and once a minute. This restores the zones after a Frigate restart and catches missed messages.
+
+If a zone entry or the MQTT prefix is invalid, a notification names the affected entries and no zones are changed until the configuration is fixed. The notification disappears automatically after the next valid run.
 
 ## Limitations
 
