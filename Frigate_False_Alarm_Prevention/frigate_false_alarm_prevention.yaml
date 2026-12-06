@@ -1,0 +1,152 @@
+blueprint:
+  name: "Frigate false alarm prevention"
+  author: coruscant187
+  source_url: https://github.com/coruscant187/ha-frigate-false-alarm-prevention/blob/main/Frigate_False_Alarm_Prevention/frigate_false_alarm_prevention.yaml
+  description: >-
+    Turns selected Frigate zones off over MQTT while a presence entity is on,
+    so expected people do not create alerts, and turns them back on otherwise.
+    Unknown or unavailable presence entities count as off, so alerts stay
+    enabled. Existing alerts are not changed. A zone that is turned off is off
+    for everything in Frigate that uses it, not only for alerts.
+  domain: automation
+  homeassistant:
+    min_version: "2024.10.0"
+  input:
+    presence_section:
+      name: Presence
+      icon: mdi:account-check
+      input:
+        presence_entities:
+          name: Presence entities
+          description: >-
+            Zones are turned off while at least one of these entities is on.
+            Any on/off source works, for example a Bluetooth, Wi-Fi or door
+            sensor, or a template sensor. Add any needed delay or hysteresis to
+            the entity itself; this blueprint reacts immediately.
+          selector:
+            entity:
+              multiple: true
+              filter:
+                - domain: binary_sensor
+                - domain: input_boolean
+    frigate_section:
+      name: Frigate
+      icon: mdi:cctv
+      input:
+        zones:
+          name: Frigate zones
+          description: >-
+            One entry per zone, written as camera/zone with the IDs from the
+            Frigate configuration, not the friendly names. Zones of several
+            cameras can be combined. Do not let another automation manage the
+            same zones.
+          selector:
+            text:
+              multiple: true
+        mqtt_prefix:
+          name: Frigate MQTT topic prefix
+          description: >-
+            Frigate's mqtt.topic_prefix, without leading or trailing slash.
+            Leave the default unless you changed it in Frigate.
+          default: frigate
+          selector:
+            text: {}
+    conditions_section:
+      name: Suppression conditions
+      icon: mdi:shield-check
+      description: Optional conditions that must pass before zones are turned off.
+      collapsed: true
+      input:
+        suppression_conditions:
+          name: Suppression conditions (optional)
+          description: >-
+            All conditions must pass for zones to be turned off, for example an
+            input_boolean to enable or disable suppression, or an alarm panel
+            that must be disarmed. If a condition fails, zones are turned back
+            on. Changes are applied within one minute.
+          default: []
+          selector:
+            condition: {}
+
+trigger_variables:
+  frigate_prefix: !input mqtt_prefix
+
+triggers:
+  - trigger: state
+    id: presence
+    entity_id: !input presence_entities
+    to: null
+  - trigger: homeassistant
+    id: ha_start
+    event: start
+  # Zone toggles are not kept across Frigate restarts. Frigate publishes
+  # "online" after every (re)connection, so the desired state is sent again.
+  - trigger: mqtt
+    id: frigate_online
+    topic: "{{ frigate_prefix ~ '/available' }}"
+    payload: "online"
+  # Catches missed messages and changes in the suppression conditions.
+  - trigger: time_pattern
+    id: periodic
+    minutes: "/1"
+
+variables:
+  presence_entities: !input presence_entities
+  zone_entries: !input zones
+  mqtt_prefix: !input mqtt_prefix
+  targets: >-
+    {% set ns = namespace(items=[]) %}
+    {% for entry in zone_entries %}
+      {% set parts = (entry | string).split('/') %}
+      {% if parts | count == 2 %}
+        {% set ns.items = ns.items + [{'camera': parts[0] | trim, 'zone': parts[1] | trim}] %}
+      {% endif %}
+    {% endfor %}
+    {{ ns.items }}
+  valid_settings: >-
+    {% set id = '^[A-Za-z0-9_.-]+$' %}
+    {{ zone_entries | count > 0
+       and targets | count == zone_entries | count
+       and targets | rejectattr('camera', 'match', id) | list | count == 0
+       and targets | rejectattr('zone', 'match', id) | list | count == 0
+       and mqtt_prefix is string
+       and mqtt_prefix is match('^[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*$') }}
+  presence_on: >-
+    {{ presence_entities | select('is_state', 'on') | list | count > 0 }}
+
+actions:
+  - if:
+      - condition: template
+        value_template: "{{ not valid_settings }}"
+    then:
+      - stop: >-
+          Invalid configuration. Enter each zone as camera/zone using Frigate IDs
+          (letters, numbers, underscores, dots and hyphens). The MQTT prefix may
+          contain slash-separated segments, but no leading or trailing slash,
+          spaces or MQTT wildcards.
+        error: true
+
+  - if:
+      - condition: template
+        value_template: "{{ presence_on }}"
+      - condition: and
+        conditions: !input suppression_conditions
+    then:
+      - variables:
+          payload: "OFF"
+      - &publish
+        repeat:
+          for_each: "{{ targets }}"
+          sequence:
+            - action: mqtt.publish
+              data:
+                topic: "{{ mqtt_prefix ~ '/' ~ repeat.item.camera ~ '/zone/' ~ repeat.item.zone ~ '/set' }}"
+                payload: "{{ payload }}"
+                qos: 1
+                retain: false
+    else:
+      - variables:
+          payload: "ON"
+      - *publish
+
+mode: restart
